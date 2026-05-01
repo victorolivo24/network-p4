@@ -1,0 +1,132 @@
+CS 214 Project 4: chatd
+
+Names:
+- Victor Olivo (vmo32)
+- Yasser Zguiouar (yz1474)
+
+Overview
+--------
+This project implements `chatd`, a simple threaded chat server that accepts TCP
+connections, requires each client to log in with a unique screen name, tracks
+each connected user's status, forwards room and private messages, and answers
+`WHO` queries. The server uses one thread per client connection and protects
+shared client state with a mutex.
+
+The implementation follows the project protocol closely:
+
+- Messages use the required `1|CODE|length|...|` framing.
+- The server reads only enough bytes to parse the header, then reads exactly the
+  body length advertised by the message.
+- Fatal protocol errors return `ERR 0` and close the connection.
+- Recoverable validation errors return `ERR 1` through `ERR 5` and keep the
+  client connected.
+
+Files
+-----
+- `chatd.c`: program entry point, listener setup, signal handling.
+- `server.c`: client registry, per-connection thread logic, command handling.
+- `protocol.c` / `protocol.h`: protocol parsing, validation, and message output.
+- `network.c` / `network.h`: socket helper functions adapted from class style.
+- `chat_test.c`: integration tests that launch the server and act as clients.
+- `Makefile`: build, test, and clean targets.
+
+Build Instructions
+------------------
+Build the server and test binary:
+
+    make
+
+Run the automated tests:
+
+    make test
+
+Remove build products:
+
+    make clean
+
+Running Instructions
+--------------------
+Start the server on a port:
+
+    ./chatd 24567
+
+The server runs until interrupted.
+
+Design Summary
+--------------
+1. Connection handling
+   The main thread opens the listening socket and accepts clients. Each new
+   connection is handed to a detached worker thread. This satisfies the project
+   requirement to manage multiple connections in one process without `poll()`.
+
+2. Shared user state
+   The server keeps a linked list of connected clients. Each client record
+   stores:
+
+   - socket file descriptor
+   - login state
+   - screen name
+   - status text
+   - send mutex
+
+   The global client list is protected by a mutex. Each client also has its own
+   send mutex so broadcasts and private messages cannot interleave on the same
+   socket. Reference counting prevents a recipient from being freed while
+   another thread is still delivering a message to it.
+
+3. Protocol parsing
+   Incoming messages are parsed in two stages:
+
+   - Read bytes one at a time until the first three `|` separators are found.
+   - Parse the length field and then read exactly that many bytes for the body.
+
+   This avoids reading past one message into the next and matches the note from
+   class about not assuming a single `read()` returns a whole message.
+
+4. Command behavior
+   - `NAM`: validates the screen name and rejects duplicates.
+   - `SET`: updates the user's status; non-empty statuses are broadcast.
+   - `MSG`: sends to `#all` or to one logged-in user; unknown users cause
+     `ERR 2`.
+   - `WHO`: returns a specific user's status or a newline-separated room list.
+
+Testing Strategy
+----------------
+Testing is black-box and integration-focused. The test binary forks the server,
+opens real TCP connections, sends protocol messages, and checks server
+responses.
+
+The automated suite covers these scenarios:
+
+1. Login and room broadcast
+   Two users connect, log in successfully, and verify that a room message sent
+   to `#all` is delivered to both clients with the correct sender.
+
+2. Private message to unknown user
+   A logged-in client sends a private message to a nonexistent recipient and
+   checks that the server returns `ERR 2`.
+
+3. Status updates and `WHO`
+   Two clients log in, one sets a status, and the other checks both `WHO user`
+   and `WHO #all` responses.
+
+4. Partial delivery and malformed protocol
+   A client sends a valid login message one byte at a time to confirm the
+   length-based parser handles split reads correctly. The same client then sends
+   an invalid message code and checks that the server replies with fatal
+   `ERR 0` and closes the socket.
+
+5. Catch-all protocol misuse
+   A client sends `MSG` before `NAM` and checks that the server returns
+   recoverable `ERR 5`.
+
+Manual checks performed:
+
+- Built with `make` using `-Wall -Wextra -Werror -pedantic`.
+- Re-ran the full suite after fixing concurrency issues around disconnects and
+  broadcasts.
+
+Known Notes
+-----------
+- The assignment only requires the server, so the included client logic exists
+  inside the test program rather than as a separate interactive client.
